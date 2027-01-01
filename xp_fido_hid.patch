@@ -1,0 +1,398 @@
+diff --git a/services/device/hid/BUILD.gn b/services/device/hid/BUILD.gn
+index 8e2df32..6fd3b06 100644
+--- a/services/device/hid/BUILD.gn
++++ b/services/device/hid/BUILD.gn
+@@ -62,6 +62,7 @@ source_set("hid") {
+       "hid_service_win.h",
+     ]
+     libs = [
++      "cfgmgr32.lib",
+       "hid.lib",
+       "setupapi.lib",
+     ]
+diff --git a/services/device/hid/hid_service_win.cc b/services/device/hid/hid_service_win.cc
+index 1bec595..1523205 100644
+--- a/services/device/hid/hid_service_win.cc
++++ b/services/device/hid/hid_service_win.cc
+@@ -10,6 +10,7 @@
+ 
+ #define INITGUID
+ 
++#include <cfgmgr32.h>
+ #include <dbt.h>
+ #include <devpkey.h>
+ #include <setupapi.h>
+@@ -51,6 +52,35 @@
+ 
+ namespace device {
+ 
++namespace internal {
++
++bool HidDeviceIdsWin::Accepts(const HIDP_CAPS& caps) const {
++  // FIDO Alliance CTAP 2.1, section 11.2.8.2 (HID device discovery).
++  return !fido_only || (caps.UsagePage == mojom::kPageFido && caps.Usage == 1);
++}
++
++bool CanUseLegacyFidoIds(base::win::Version version, DWORD error) {
++  // XP x64 reports SERVER_2003. Microsoft documents DEVPKEY_Device_ContainerId
++  // starting with Windows 7, even though Vista already supports Parent.
++  return version >= base::win::Version::XP &&
++         version < base::win::Version::WIN7 &&
++         (error == ERROR_INVALID_REG_PROPERTY || error == ERROR_NOT_FOUND);
++}
++
++std::optional<HidDeviceIdsWin> MakeLegacyFidoIds(std::wstring instance_id) {
++  if (instance_id.empty()) {
++    return std::nullopt;
++  }
++
++  // The parent instance ID already distinguishes identical keys. Use the
++  // same normalized ID to group collections of the same HID interface.
++  instance_id = base::ToLowerASCII(instance_id);
++  return HidDeviceIdsWin{base::SysWideToUTF8(instance_id),
++                         std::move(instance_id), /*fido_only=*/true};
++}
++
++}  // namespace internal
++
+ namespace {
+ 
+ // Flags for the BitField member of HIDP_BUTTON_CAPS and HIDP_VALUE_CAPS. This
+@@ -87,7 +117,8 @@ void UnpackBitField(uint16_t bit_field, mojom::HidReportItem* item) {
+ std::optional<std::wstring> GetDeviceStringProperty(
+     HDEVINFO device_info_set,
+     SP_DEVINFO_DATA& device_info_data,
+-    const DEVPROPKEY& property_key) {
++    const DEVPROPKEY& property_key,
++    DWORD& last_error) {
+   DEVPROPTYPE property_type;
+   DWORD required_size;
+   if (SetupDiGetDeviceProperty(device_info_set, &device_info_data,
+@@ -99,7 +130,7 @@ std::optional<std::wstring> GetDeviceStringProperty(
+     return std::nullopt;
+   }
+ 
+-  DWORD last_error = GetLastError();
++  last_error = GetLastError();
+   if (last_error == ERROR_NOT_FOUND)
+     return std::nullopt;
+ 
+@@ -117,6 +148,7 @@ std::optional<std::wstring> GetDeviceStringProperty(
+           reinterpret_cast<PBYTE>(
+               base::WriteInto(&property_buffer, required_size)),
+           required_size, /*RequiredSize=*/nullptr, /*Flags=*/0)) {
++    last_error = GetLastError();
+     HID_PLOG(DEBUG) << "SetupDiGetDeviceProperty failed";
+     return std::nullopt;
+   }
+@@ -131,13 +163,15 @@ std::optional<std::wstring> GetDeviceStringProperty(
+ std::optional<std::string> GetDeviceGuidProperty(
+     HDEVINFO device_info_set,
+     SP_DEVINFO_DATA& device_info_data,
+-    const DEVPROPKEY& property_key) {
++    const DEVPROPKEY& property_key,
++    DWORD& last_error) {
+   DEVPROPTYPE property_type;
+   GUID property_buffer;
+   if (!SetupDiGetDeviceProperty(
+           device_info_set, &device_info_data, &property_key, &property_type,
+           reinterpret_cast<PBYTE>(&property_buffer), sizeof(property_buffer),
+           /*RequiredSize=*/nullptr, /*Flags=*/0)) {
++    last_error = GetLastError();
+     HID_PLOG(DEBUG) << "SetupDiGetDeviceProperty failed";
+     return std::nullopt;
+   }
+@@ -221,9 +255,11 @@ base::win::ScopedDevInfo GetDeviceInfoSetFromDevicePath(
+   }
+ 
+   std::wstring intf_device_path;
+-  GetDeviceInfoAndPathFromInterface(device_info_set.get(),
+-                                    device_interface_data, device_info_data,
+-                                    &intf_device_path);
++  if (!GetDeviceInfoAndPathFromInterface(device_info_set.get(),
++                                         device_interface_data,
++                                         device_info_data, &intf_device_path)) {
++    return base::win::ScopedDevInfo();
++  }
+   DCHECK_EQ(intf_device_path, device_path);
+   return device_info_set;
+ }
+@@ -233,7 +269,8 @@ base::win::ScopedDevInfo GetDeviceInfoSetFromDevicePath(
+ // instance ID could not be retrieved.
+ std::optional<std::wstring> GetParentInstanceId(
+     HDEVINFO device_info_set,
+-    SP_DEVICE_INTERFACE_DATA& device_interface_data) {
++    SP_DEVICE_INTERFACE_DATA& device_interface_data,
++    DWORD& last_error) {
+   // Get device info for |device_interface_data|.
+   SP_DEVINFO_DATA device_info_data = {.cbSize = sizeof(device_info_data)};
+   std::wstring device_path;
+@@ -244,7 +281,7 @@ std::optional<std::wstring> GetParentInstanceId(
+ 
+   // Get the parent instance ID.
+   auto instance_id = GetDeviceStringProperty(device_info_set, device_info_data,
+-                                             DEVPKEY_Device_Parent);
++                                             DEVPKEY_Device_Parent, last_error);
+   if (!instance_id)
+     return std::nullopt;
+ 
+@@ -256,6 +293,40 @@ std::optional<std::wstring> GetParentInstanceId(
+       *instance_id, std::wstring_view(L"\0", 1), base::TRIM_TRAILING));
+ }
+ 
++// Used for both initial enumeration and device arrival.
++std::optional<internal::HidDeviceIdsWin> GetDeviceIds(
++    HDEVINFO device_info_set,
++    SP_DEVINFO_DATA& device_info_data,
++    SP_DEVICE_INTERFACE_DATA& device_interface_data) {
++  // Capture property errors at the call site, before logging or cleanup.
++  DWORD error = ERROR_SUCCESS;
++  auto container = GetDeviceGuidProperty(device_info_set, device_info_data,
++                                         DEVPKEY_Device_ContainerId, error);
++  if (container) {
++    auto parent = GetParentInstanceId(device_info_set, device_interface_data,
++                                      error);
++    if (parent) {
++      return internal::HidDeviceIdsWin{std::move(*container),
++                                       std::move(*parent)};
++    }
++  }
++
++  if (!internal::CanUseLegacyFidoIds(base::win::GetVersion(), error)) {
++    return std::nullopt;
++  }
++
++  DEVINST parent;
++  if (CM_Get_Parent(&parent, device_info_data.DevInst, 0) != CR_SUCCESS) {
++    return std::nullopt;
++  }
++  wchar_t instance_id[MAX_DEVICE_ID_LEN] = {};
++  if (CM_Get_Device_IDW(parent, instance_id, MAX_DEVICE_ID_LEN, 0) !=
++      CR_SUCCESS) {
++    return std::nullopt;
++  }
++  return internal::MakeLegacyFidoIds(instance_id);
++}
++
+ mojom::HidReportItemPtr CreateHidReportItem(
+     const HidServiceWin::PreparsedData::ReportItem& item) {
+   auto hid_report_item = mojom::HidReportItem::New();
+@@ -559,19 +630,10 @@ void HidServiceWin::EnumerateBlocking(
+         continue;
+       }
+ 
+-      // Get the container ID for the physical device.
+-      auto physical_device_id = GetDeviceGuidProperty(
+-          device_info_set.get(), device_info_data, DEVPKEY_Device_ContainerId);
+-      if (!physical_device_id)
+-        continue;
+-
+-      auto interface_id =
+-          GetParentInstanceId(device_info_set.get(), device_interface_data);
+-      if (!interface_id)
+-        continue;
+-
+-      AddDeviceBlocking(service, task_runner, device_path, *physical_device_id,
+-                        *interface_id);
++      if (auto ids = GetDeviceIds(device_info_set.get(), device_info_data,
++                                  device_interface_data)) {
++        AddDeviceBlocking(service, task_runner, device_path, *ids);
++      }
+     }
+   }
+ 
+@@ -656,16 +718,26 @@ void HidServiceWin::AddDeviceBlocking(
+     base::WeakPtr<HidServiceWin> service,
+     scoped_refptr<base::SequencedTaskRunner> task_runner,
+     const std::wstring& device_path,
+-    const std::string& physical_device_id,
+-    const std::wstring& interface_id) {
+-  base::win::ScopedHandle device_handle(OpenDevice(device_path));
++    const internal::HidDeviceIdsWin& ids) {
++  // For legacy discovery only request metadata. Connect() opens for I/O.
++  auto device_handle =
++      ids.fido_only
++          ? base::win::ScopedHandle(CreateFileW(
++                device_path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr))
++          : OpenDevice(device_path);
+   if (!device_handle.is_valid()) {
+     return;
+   }
+ 
+   auto preparsed_data = HidPreparsedData::Create(device_handle.Get());
+-  if (!preparsed_data)
++  if (!preparsed_data || !ids.Accepts(preparsed_data->GetCaps())) {
+     return;
++  }
++
++  if (ids.fido_only) {
++    HID_LOG(DEBUG) << "Using legacy FIDO HID device identification";
++  }
+ 
+   HIDD_ATTRIBUTES attrib = {.Size = sizeof(attrib)};
+   if (!HidD_GetAttributes(device_handle.Get(), &attrib)) {
+@@ -691,7 +763,8 @@ void HidServiceWin::AddDeviceBlocking(
+   // This populates the HidDeviceInfo instance without a raw report descriptor.
+   // The descriptor is unavailable on Windows.
+   auto device_info = base::MakeRefCounted<HidDeviceInfo>(
+-      device_path, physical_device_id, base::SysWideToUTF8(interface_id),
++      device_path, ids.physical_device_id,
++      base::SysWideToUTF8(ids.interface_id),
+       vendor_id, product_id, product_string, serial_number,
+       // TODO(crbug.com/40398791): Detect Bluetooth.
+       mojom::HidBusType::kHIDBusTypeUSB, std::move(collection),
+@@ -720,23 +793,16 @@ void HidServiceWin::OnDeviceAdded(const GUID& class_guid,
+     return;
+   }
+ 
+-  // Get the container ID for the physical device.
+-  auto physical_device_id = GetDeviceGuidProperty(
+-      device_info_set.get(), device_info_data, DEVPKEY_Device_ContainerId);
+-  if (!physical_device_id)
+-    return;
+-
+-  // The parent device represents the HID interface.
+-  auto interface_id =
+-      GetParentInstanceId(device_info_set.get(), device_interface_data);
+-  if (!interface_id)
++  auto ids = GetDeviceIds(device_info_set.get(), device_info_data,
++                          device_interface_data);
++  if (!ids) {
+     return;
+-
++  }
+   blocking_task_runner_->PostTask(
+       FROM_HERE,
+       base::BindOnce(&HidServiceWin::AddDeviceBlocking,
+                      weak_factory_.GetWeakPtr(), task_runner_, device_path,
+-                     *physical_device_id, *interface_id));
++                     std::move(*ids)));
+ }
+ 
+ void HidServiceWin::OnDeviceRemoved(const GUID& class_guid,
+diff --git a/services/device/hid/hid_service_win.h b/services/device/hid/hid_service_win.h
+index 1d9e1b8..142d35c 100644
+--- a/services/device/hid/hid_service_win.h
++++ b/services/device/hid/hid_service_win.h
+@@ -19,6 +19,7 @@ extern "C" {
+ }
+ // clang-format on
+ 
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -26,6 +27,7 @@ extern "C" {
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
+ #include "base/win/scoped_handle.h"
++#include "base/win/windows_version.h"
+ #include "device/base/device_monitor_win.h"
+ #include "services/device/hid/hid_service.h"
+ 
+@@ -35,6 +37,21 @@ class SequencedTaskRunner;
+ 
+ namespace device {
+ 
++namespace internal {
++
++struct HidDeviceIdsWin {
++  std::string physical_device_id;
++  std::wstring interface_id;
++  bool fido_only = false;
++
++  bool Accepts(const HIDP_CAPS& caps) const;
++};
++
++bool CanUseLegacyFidoIds(base::win::Version version, DWORD error);
++std::optional<HidDeviceIdsWin> MakeLegacyFidoIds(std::wstring instance_id);
++
++}  // namespace internal
++
+ class HidServiceWin : public HidService, public DeviceMonitorWin::Observer {
+  public:
+   // Interface for accessing information contained in the opaque
+@@ -149,8 +166,7 @@ class HidServiceWin : public HidService, public DeviceMonitorWin::Observer {
+       base::WeakPtr<HidServiceWin> service,
+       scoped_refptr<base::SequencedTaskRunner> task_runner,
+       const std::wstring& device_path,
+-      const std::string& physical_device_id,
+-      const std::wstring& interface_id);
++      const internal::HidDeviceIdsWin& ids);
+ 
+   // DeviceMonitorWin::Observer implementation:
+   void OnDeviceAdded(const GUID& class_guid,
+diff --git a/services/device/hid/hid_service_win_unittest.cc b/services/device/hid/hid_service_win_unittest.cc
+index 874b6b7..7b01f91 100644
+--- a/services/device/hid/hid_service_win_unittest.cc
++++ b/services/device/hid/hid_service_win_unittest.cc
+@@ -6,6 +6,9 @@
+ 
+ #include <windows.h>
+ 
++#include <setupapi.h>
++#undef LogSeverity
++
+ #include <vector>
+ 
+ #include "base/functional/bind.h"
+@@ -50,6 +53,58 @@ class HidServiceWinTest : public ::testing::Test {
+ 
+ }  // namespace
+ 
++TEST_F(HidServiceWinTest, LegacyFidoPropertyFailures) {
++  using base::win::Version;
++  using internal::CanUseLegacyFidoIds;
++  for (auto version : {Version::XP, Version::SERVER_2003, Version::VISTA}) {
++    EXPECT_TRUE(CanUseLegacyFidoIds(version, ERROR_INVALID_REG_PROPERTY));
++    EXPECT_TRUE(CanUseLegacyFidoIds(version, ERROR_NOT_FOUND));
++    EXPECT_FALSE(CanUseLegacyFidoIds(version, ERROR_SUCCESS));
++    EXPECT_FALSE(CanUseLegacyFidoIds(version, ERROR_ACCESS_DENIED));
++    EXPECT_FALSE(CanUseLegacyFidoIds(version, ERROR_DEVICE_NOT_CONNECTED));
++    EXPECT_FALSE(CanUseLegacyFidoIds(version, ERROR_INSUFFICIENT_BUFFER));
++  }
++  for (auto version : {Version::PRE_XP, Version::WIN7, Version::WIN10}) {
++    EXPECT_FALSE(CanUseLegacyFidoIds(version, ERROR_NOT_FOUND));
++    EXPECT_FALSE(CanUseLegacyFidoIds(version, ERROR_INVALID_REG_PROPERTY));
++  }
++}
++
++TEST_F(HidServiceWinTest, LegacyFidoDeviceGrouping) {
++  using internal::MakeLegacyFidoIds;
++  EXPECT_FALSE(MakeLegacyFidoIds(L""));
++  auto first = MakeLegacyFidoIds(L"USB\\Key\\A");
++  auto same = MakeLegacyFidoIds(L"usb\\key\\a");
++  auto second = MakeLegacyFidoIds(L"USB\\Key\\B");
++  ASSERT_TRUE(first && same && second);
++  EXPECT_TRUE(first->fido_only);
++  EXPECT_EQ(first->physical_device_id, "usb\\key\\a");
++  EXPECT_EQ(first->interface_id, L"usb\\key\\a");
++  EXPECT_EQ(first->interface_id, same->interface_id);
++  EXPECT_EQ(first->physical_device_id, same->physical_device_id);
++  EXPECT_NE(first->physical_device_id, second->physical_device_id);
++  EXPECT_NE(first->interface_id, second->interface_id);
++}
++
++TEST_F(HidServiceWinTest, FidoCollectionUsage) {
++  internal::HidDeviceIdsWin legacy;
++  legacy.fido_only = true;
++  HIDP_CAPS caps = {};
++  caps.UsagePage = 0xf1d0;
++  caps.Usage = 1;
++  EXPECT_TRUE(legacy.Accepts(caps));
++  caps.Usage = 2;
++  EXPECT_FALSE(legacy.Accepts(caps));
++
++  // A composite key can also expose an OTP keyboard.
++  caps.UsagePage = 1;
++  caps.Usage = 6;
++  EXPECT_FALSE(legacy.Accepts(caps));
++  EXPECT_TRUE(internal::HidDeviceIdsWin{}.Accepts(caps));
++  caps.Usage = 1;
++  EXPECT_FALSE(legacy.Accepts(caps));
++}
++
+ TEST_F(HidServiceWinTest, TestOpenDeviceThroughGcpw) {
+   // 1. Set up test parameters.
+   std::wstring pipe_name =
